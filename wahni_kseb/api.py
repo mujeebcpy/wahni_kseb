@@ -1,4 +1,5 @@
 import base64
+import json
 
 import frappe
 from frappe.utils import now_datetime
@@ -9,11 +10,15 @@ from kseb_client import (
     KSEBTurnstileError,
     KSEBValidationError,
 )
+from kseb_client.transformer import _parse_transformer_data as parse_transformer_data
 from wahni_kseb.annexure.printing import generate_annexure
 
 # The Lead dialog looks for this prefix (and the "Turnstile verification" text of
 # KSEBTurnstileError) to retry the right step instead of failing.
 CAPTCHA_REJECTED = "CAPTCHA rejected by KSEB"
+
+# The Lead dialog looks for this text to ask for a reinstall of an old bookmarklet.
+BOOKMARKLET_OUTDATED = "Reinstall the KSEB bookmarklet"
 
 BILL_FIELDS = ("registered_mobile", "consumer_name", "customer_address", "tariff", "phase", "connected_load")
 
@@ -162,24 +167,23 @@ def fetch_bill_details(lead, bill_captcha_code, bill_session_id):
 
 
 @frappe.whitelist()
-def fetch_transformer_capacity(lead, turnstile_token, without_bill=0):
-    """Fetch and save the transformer capacity for the Lead's consumer.
+def save_transformer_capacity(lead, kseb_result, without_bill=0):
+    """Save the transformer capacity the bookmarklet fetched on the KSEB website.
 
-    ``turnstile_token`` comes from the Cloudflare Turnstile check the user completed on
-    the KSEB website. Section details are fetched here when the bill step was skipped.
+    KSEB accepts a Turnstile token only from the browser that solved it (the token is bound
+    to a per-session nonce, and more), so the server cannot make this request itself. The
+    bookmarklet makes it in the KSEB tab and sends back ``{"v", "consumer_no", "response"}``,
+    where ``response`` is KSEB's getDTRAvailable JSON. Section details are fetched here when
+    the bill step was skipped.
     """
     consumer_no, _ = _get_lead_kseb_details(lead, require_mobile=False)
+    transformer = _parse_kseb_result(kseb_result, consumer_no)
     without_bill = frappe.utils.cint(without_bill)
     doc = _get_or_create_check(lead, consumer_no)
-    fetch_section = without_bill or not doc.section_code
 
-    def fetch():
-        client = KSEBClient()
-        section = client.get_section(consumer_no) if fetch_section else None
-        transformer = client.get_transformer(consumer_no, turnstile_token=turnstile_token or "")
-        return section, transformer
-
-    section, transformer = _call_kseb("transformer capacity", fetch)
+    section = None
+    if without_bill or not doc.section_code:
+        section = _call_kseb("section details", lambda: KSEBClient().get_section(consumer_no))
 
     if without_bill:
         doc.lookup_method = "Without Bill"
@@ -187,6 +191,31 @@ def fetch_transformer_capacity(lead, turnstile_token, without_bill=0):
         _apply_section(doc, section)
     _apply_transformer(doc, transformer)
     return _save(doc)
+
+
+def _parse_kseb_result(kseb_result, consumer_no):
+    """Return the Transformer in the bookmarklet's result, checking it is for this consumer."""
+    try:
+        result = json.loads(kseb_result) if isinstance(kseb_result, str) else kseb_result
+    except ValueError:
+        result = None
+    if not isinstance(result, dict) or not isinstance(result.get("response"), dict):
+        frappe.throw(f"{BOOKMARKLET_OUTDATED}: the KSEB result is not in the expected format.")
+    if str(result.get("consumer_no") or "").strip() != consumer_no:
+        frappe.throw(
+            "The KSEB result is for a different consumer number. "
+            "Click Verify on KSEB from this Lead and try again."
+        )
+
+    response = result["response"]
+    if str(response.get("err_flag")) != "0":
+        frappe.throw(f"KSEB rejected the lookup: {response.get('disp_msg') or 'Lookup failed'}")
+    if not isinstance(response.get("dtr"), dict):
+        frappe.throw("The KSEB result did not include transformer details.")
+    try:
+        return parse_transformer_data(response["dtr"], response.get("ason"))
+    except ValueError as e:
+        frappe.throw(f"Could not read the KSEB result: {e}")
 
 
 @frappe.whitelist()

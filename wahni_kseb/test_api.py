@@ -1,9 +1,10 @@
 """KSEB lookup endpoint tests with the KSEB client and database mocked; no site required."""
+import json
 import unittest
 from unittest.mock import MagicMock, patch
 
 import frappe
-from kseb_client import BillInfo, KSEBTurnstileError, SectionInfo, Transformer
+from kseb_client import BillInfo, SectionInfo
 
 from wahni_kseb import api
 
@@ -51,10 +52,20 @@ BILL = BillInfo(
     consumer_no="1156680000000", consumer_name="Anil", section="Valappad", dtr="KUNJIPALLI",
     connected_load="5 kW", tariff="LT-1A", phase="Single Phase", customer_address="Valappad",
 )
-TRANSFORMER = Transformer(
-    transformer_name="KUNJIPALLI", division="", sub_division="", allowed_cap=81.0, comp_cap=29.025,
-    regi=0.0, balance_available=51.975, capacity_kva=100.0, as_on="28-10-2026 02:04 pm",
-)
+
+
+def kseb_result(consumer_no="1156680000000", response=None):
+    """The JSON the bookmarklet sends: KSEB's getDTRAvailable response for the consumer."""
+    if response is None:
+        response = {
+            "err_flag": 0,
+            "ason": "28-10-2026 02:04 pm",
+            "dtr": {
+                "transformer_name": "KUNJIPALLI", "capacity": "100", "available_cap": "81",
+                "connected_cap": "29.025", "balance_cap": "51.975",
+            },
+        }
+    return json.dumps({"v": 4, "consumer_no": consumer_no, "response": response})
 
 
 class TestKSEBLookup(unittest.TestCase):
@@ -65,7 +76,6 @@ class TestKSEBLookup(unittest.TestCase):
         self.client.get_section.return_value = SECTION
         self.client.download_bill.return_value = b"%PDF"
         self.client.parse_bill.return_value = BILL
-        self.client.get_transformer.return_value = TRANSFORMER
 
         def get_doc(doctype, name=None):
             return self.lead if doctype == "Lead" else self.check
@@ -106,11 +116,11 @@ class TestKSEBLookup(unittest.TestCase):
     def test_transformer_step_after_bill_reuses_saved_section(self):
         self.check = Doc(new=False, consumer_no="1156680000000", section_code="5668", lookup_method="Bill")
 
-        api.fetch_transformer_capacity("LEAD-1", "token")
+        api.save_transformer_capacity("LEAD-1", kseb_result())
 
         self.client.get_section.assert_not_called()
-        self.client.get_transformer.assert_called_once_with("1156680000000", turnstile_token="token")
         self.assertEqual(self.check.lookup_method, "Bill")
+        self.assertEqual(self.check.transformer_name, "KUNJIPALLI")
         self.assertEqual(self.check.balance_available, 51.975)
         self.assertEqual(self.check.transformer_capacity_kva, 100.0)
         self.assertEqual(self.check.kseb_as_on, "28-10-2026 02:04 pm")
@@ -119,37 +129,48 @@ class TestKSEBLookup(unittest.TestCase):
     def test_without_bill_fetches_section_and_does_not_need_mobile(self):
         self.lead.custom_kseb_connected_mobile_no = ""
 
-        api.fetch_transformer_capacity("LEAD-1", "token", without_bill=1)
+        api.save_transformer_capacity("LEAD-1", kseb_result(), without_bill=1)
 
         self.client.get_section.assert_called_once_with("1156680000000")
         self.assertEqual(self.check.lookup_method, "Without Bill")
         self.assertEqual(self.check.section, "Valappad")
         self.assertTrue(self.check.saved)
 
-    def test_rejected_turnstile_token_shows_kseb_message_and_saves_nothing(self):
-        self.client.get_transformer.side_effect = KSEBTurnstileError(
-            "Turnstile verification failed: Verification failed. Complete the Cloudflare check again."
-        )
+    def test_result_for_another_consumer_is_rejected(self):
+        with self.assertRaises(Thrown) as ctx:
+            api.save_transformer_capacity("LEAD-1", kseb_result(consumer_no="1156689999999"), without_bill=1)
+
+        self.assertIn("different consumer number", str(ctx.exception))
+        self.assertFalse(self.check.saved)
+
+    def test_kseb_error_in_result_is_shown_and_saves_nothing(self):
+        result = kseb_result(response={"err_flag": 1, "disp_msg": "Verification failed"})
 
         with self.assertRaises(Thrown) as ctx:
-            api.fetch_transformer_capacity("LEAD-1", "used-token", without_bill=1)
+            api.save_transformer_capacity("LEAD-1", result, without_bill=1)
 
-        self.assertIn("Turnstile verification failed", str(ctx.exception))
+        self.assertIn("Verification failed", str(ctx.exception))
         self.assertFalse(self.check.saved)
+
+    def test_old_bookmarklet_payload_asks_for_reinstall(self):
+        with self.assertRaises(Thrown) as ctx:
+            api.save_transformer_capacity("LEAD-1", "some-turnstile-token", without_bill=1)
+
+        self.assertIn(api.BOOKMARKLET_OUTDATED, str(ctx.exception))
 
     def test_lead_without_consumer_number_is_rejected(self):
         self.lead.custom_kseb_consumer_no = ""
 
         with self.assertRaises(Thrown) as ctx:
-            api.fetch_transformer_capacity("LEAD-1", "token", without_bill=1)
+            api.save_transformer_capacity("LEAD-1", kseb_result(), without_bill=1)
 
         self.assertIn("Consumer Number on the Lead", str(ctx.exception))
-        self.client.get_transformer.assert_not_called()
+        self.assertFalse(self.check.saved)
 
     def test_bill_details_of_a_previous_consumer_are_cleared(self):
         self.check = Doc(new=False, consumer_no="1156689999999", consumer_name="Old", registered_mobile="9000000000")
 
-        api.fetch_transformer_capacity("LEAD-1", "token", without_bill=1)
+        api.save_transformer_capacity("LEAD-1", kseb_result(), without_bill=1)
 
         self.assertEqual(self.check.consumer_no, "1156680000000")
         self.assertIsNone(self.check.consumer_name)

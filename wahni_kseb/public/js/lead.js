@@ -15,12 +15,15 @@ frappe.ui.form.on("Lead", {
     }
 });
 
-// The transformer lookup is protected by Cloudflare Turnstile on the KSEB website. The user
-// completes the check in a popup and clicks our bookmarklet, which posts the token back here.
+// The transformer lookup is protected by Cloudflare Turnstile on the KSEB website, and KSEB
+// accepts the token only from the browser that solved it. So the user completes the check in
+// a KSEB tab and clicks our bookmarklet, which runs the lookup there and posts the result here.
 const KSEB_VERIFY_URL = "https://wss.kseb.in/selfservices/reCap";
 const KSEB_VERIFY_ORIGIN = "https://wss.kseb.in";
 const KSEB_MESSAGE_TYPE = "wahni-kseb-turnstile";
-const KSEB_BOOKMARKLET_VERSION = 1;
+const KSEB_BOOKMARKLET_VERSION = 4;
+// ERPNext passes the consumer number to the bookmarklet in the KSEB tab's URL fragment.
+const KSEB_CONSUMER_HASH = "wahni-consumer=";
 const KSEB_BOOKMARKLET_USED_KEY = "wahni_kseb_bookmarklet_used";
 
 function open_kseb_lookup_dialog(frm) {
@@ -77,10 +80,10 @@ function open_kseb_lookup_dialog(frm) {
                 fieldtype: "HTML"
             },
             {
-                fieldname: "turnstile_token",
-                fieldtype: "Data",
-                label: __("Turnstile Token"),
-                description: __("Filled in by the bookmarklet. You can also paste it here.")
+                fieldname: "kseb_result",
+                fieldtype: "Small Text",
+                label: __("KSEB Result"),
+                description: __("Filled in by the bookmarklet. You can also paste the result it copied here.")
             }
         ],
         primary_action_label: __("Continue"),
@@ -89,7 +92,7 @@ function open_kseb_lookup_dialog(frm) {
                 run_bill_lookup(frm, dialog, values);
                 return;
             }
-            fetch_transformer_capacity(frm, dialog, values.turnstile_token);
+            save_transformer_capacity(frm, dialog, values.kseb_result);
         }
     });
 
@@ -98,18 +101,23 @@ function open_kseb_lookup_dialog(frm) {
         billDone: false,
         billSessionId: null,
         busy: false,
+        consumerNo: consumer_no,
         popup: null
     };
 
     const on_message = (event) => {
         if (event.origin !== KSEB_VERIFY_ORIGIN) return;
         const data = event.data;
-        if (!data || data.type !== KSEB_MESSAGE_TYPE || typeof data.token !== "string" || !data.token) return;
+        if (!data || data.type !== KSEB_MESSAGE_TYPE || typeof data.result !== "string" || !data.result) return;
         if (data.v !== KSEB_BOOKMARKLET_VERSION) {
             frappe.show_alert({ message: __("A newer KSEB bookmarklet is available. Please reinstall it."), indicator: "orange" });
         }
-        dialog.set_value("turnstile_token", data.token);
-        fetch_transformer_capacity(frm, dialog, data.token);
+        // Tell the bookmarklet the result arrived, so it can close the KSEB tab.
+        if (event.source) {
+            event.source.postMessage({ type: `${KSEB_MESSAGE_TYPE}-ack` }, event.origin);
+        }
+        dialog.set_value("kseb_result", data.result);
+        save_transformer_capacity(frm, dialog, data.result);
     };
     window.addEventListener("message", on_message);
     dialog.onhide = () => {
@@ -137,7 +145,7 @@ function update_lookup_dialog(dialog) {
     dialog.set_df_property("bill_captcha_code", "hidden", !is_bill_step);
     dialog.set_df_property("bill_captcha_code", "reqd", is_bill_step);
     dialog.set_df_property("verify_html", "hidden", is_bill_step);
-    dialog.set_df_property("turnstile_token", "hidden", is_bill_step);
+    dialog.set_df_property("kseb_result", "hidden", is_bill_step);
     dialog.get_primary_btn().text(is_bill_step ? __("Fetch Bill Details") : __("Fetch Capacity"));
 
     if (is_bill_step) {
@@ -150,13 +158,14 @@ function update_lookup_dialog(dialog) {
 }
 
 function render_verify_step(dialog, status) {
+    const consumer_no = dialog.__kseb.consumerNo;
     const $wrapper = dialog.get_field("verify_html").$wrapper;
     $wrapper.html(`
         ${dialog.__kseb.billDone ? `<p class="text-success">${__("Bill details saved.")}</p>` : ""}
         <ol class="text-muted" style="padding-left: 18px;">
             <li>${__("Click <b>Verify on KSEB</b>. The KSEB page opens in a new tab.")}</li>
-            <li>${__("Complete the Cloudflare check there. Do not press KSEB's own button.")}</li>
-            <li>${__("Click the <b>KSEB → ERPNext</b> bookmarklet. The capacity is fetched automatically.")}</li>
+            <li>${__("Complete the Cloudflare check there. Do not press KSEB's own button or type a consumer number.")}</li>
+            <li>${__("Click the <b>KSEB → ERPNext</b> bookmarklet. It checks the capacity and sends it here.")}</li>
         </ol>
         <p><button type="button" class="btn btn-primary btn-sm kseb-open-verify">${__("Verify on KSEB")}</button></p>
         <p class="kseb-verify-status ${status && status.error ? "text-danger" : "text-muted"}">
@@ -164,7 +173,7 @@ function render_verify_step(dialog, status) {
         </p>
         <div class="kseb-bookmarklet-help"></div>
     `);
-    $wrapper.find(".kseb-open-verify").on("click", () => open_kseb_verify_window(dialog));
+    $wrapper.find(".kseb-open-verify").on("click", () => open_kseb_verify_window(dialog, consumer_no));
     render_bookmarklet_help($wrapper.find(".kseb-bookmarklet-help"), bookmarklet_used());
 }
 
@@ -175,12 +184,12 @@ function set_verify_status(dialog, message, error = false) {
         .text(message);
 }
 
-function open_kseb_verify_window(dialog) {
-    dialog.set_value("turnstile_token", "");
+function open_kseb_verify_window(dialog, consumer_no) {
+    dialog.set_value("kseb_result", "");
     // Must run in the click handler, or the browser blocks the popup. No "noopener":
-    // the bookmarklet needs window.opener to send the token back. No window features either:
+    // the bookmarklet needs window.opener to send the result back. No window features either:
     // Chrome hides the bookmarks bar in popup windows, so open a normal tab instead.
-    const popup = window.open(KSEB_VERIFY_URL, "kseb_verify");
+    const popup = window.open(`${KSEB_VERIFY_URL}#${KSEB_CONSUMER_HASH}${encodeURIComponent(consumer_no)}`, "kseb_verify");
     if (!popup) {
         frappe.msgprint(__("The browser blocked the KSEB window. Allow popups for this site and try again."));
         return;
@@ -223,38 +232,37 @@ function run_bill_lookup(frm, dialog, values) {
     });
 }
 
-function fetch_transformer_capacity(frm, dialog, token) {
+function save_transformer_capacity(frm, dialog, kseb_result) {
     if (dialog.__kseb.busy) return;
-    if (!token) {
+    if (!kseb_result) {
         frappe.msgprint(__("Complete the KSEB verification and click the bookmarklet first."));
         return;
     }
     dialog.__kseb.busy = true;
-    set_verify_status(dialog, __("Fetching transformer capacity..."));
+    set_verify_status(dialog, __("Saving transformer capacity..."));
     frappe.call({
-        method: "wahni_kseb.api.fetch_transformer_capacity",
+        method: "wahni_kseb.api.save_transformer_capacity",
         args: {
             lead: frm.doc.name,
-            turnstile_token: token,
+            kseb_result: kseb_result,
             without_bill: dialog.get_value("method") === "without_bill" ? 1 : 0
         },
         freeze: true,
-        freeze_message: __("Checking KSEB grid availability..."),
+        freeze_message: __("Saving KSEB grid availability..."),
         callback(r) {
             if (!r.message) return;
             mark_bookmarklet_used();
             dialog.hide();
             show_grid_check_result(r.message);
         },
-        error(xhr) {
-            // A Turnstile token works only once, so the user has to verify again.
-            dialog.set_value("turnstile_token", "");
-            const message = get_frappe_error_message(xhr);
+        error(r) {
+            dialog.set_value("kseb_result", "");
+            const message = get_frappe_error_message(r);
             set_verify_status(
                 dialog,
-                is_kseb_turnstile_error(message)
-                    ? __("KSEB rejected the verification. Click Verify on KSEB and try again.")
-                    : __("Could not fetch the transformer capacity. Click Verify on KSEB to try again."),
+                is_kseb_bookmarklet_error(message)
+                    ? __("Reinstall the KSEB bookmarklet, then click Verify on KSEB and try again.")
+                    : __("Could not save the transformer capacity. Click Verify on KSEB to try again."),
                 true
             );
         },
@@ -302,16 +310,34 @@ function show_grid_check_result(result) {
 // Bookmarklet
 
 function kseb_bookmarklet_url() {
-    // The token is only ever posted to this ERPNext site's origin.
+    // The result is only ever posted to this ERPNext site's origin.
     const target = JSON.stringify(window.location.origin);
     const source =
-        `(()=>{` +
+        `(async()=>{` +
         `if(location.origin!=="${KSEB_VERIFY_ORIGIN}"){alert("Open the KSEB DTR Capacity page from ERPNext first.");return;}` +
         `const t=(document.querySelector('[name="cf-turnstile-response"]')||{}).value;` +
         `if(!t){alert("Complete the Cloudflare check on this page first.");return;}` +
-        `if(window.opener){window.opener.postMessage({type:"${KSEB_MESSAGE_TYPE}",v:${KSEB_BOOKMARKLET_VERSION},token:t},${target});window.close();return;}` +
-        `navigator.clipboard.writeText(t).then(()=>alert("Token copied. Paste it in the Turnstile Token field in ERPNext."),` +
-        `()=>prompt("Copy this token and paste it in the Turnstile Token field in ERPNext:",t));` +
+        `const h=location.hash.split("${KSEB_CONSUMER_HASH}")[1];` +
+        `const c=h?decodeURIComponent(h):"";` +
+        `if(!/^\\d{13}$/.test(c)){alert("Open this page with the Verify on KSEB button in ERPNext.");return;}` +
+        // The same request KSEB's own Check Capacity button makes, so the token is accepted.
+        `let d;` +
+        `try{const r=await fetch("/selfservices/getDTRAvailable",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},` +
+        `body:new URLSearchParams({consumerNum:c,"cf-turnstile-response":t})});d=await r.json();}` +
+        `catch(e){alert("KSEB lookup failed: "+e);return;}` +
+        // The token and KSEB's session nonce are single use; get a new check for the next try.
+        `if(window.wssTurnstileReset)window.wssTurnstileReset();` +
+        `if(String(d.err_flag)!=="0"){alert("KSEB: "+(d.disp_msg||"Lookup failed")+"\\nComplete the Cloudflare check again and click the bookmarklet.");return;}` +
+        `const v=JSON.stringify({v:${KSEB_BOOKMARKLET_VERSION},consumer_no:c,response:d});` +
+        `const copy=(m)=>navigator.clipboard.writeText(v).then(()=>alert(m+"Result copied. Paste it in the KSEB Result field in ERPNext."),` +
+        `()=>prompt(m+"Copy this and paste it in the KSEB Result field in ERPNext:",v));` +
+        `if(!window.opener){copy("");return;}` +
+        // Close the tab only after ERPNext confirms it received the result. A message to the
+        // wrong origin (bookmarklet installed from another ERPNext URL) is dropped silently.
+        `let done=false;` +
+        `addEventListener("message",(e)=>{if(e.origin===${target}&&e.data&&e.data.type==="${KSEB_MESSAGE_TYPE}-ack"){done=true;window.close();}});` +
+        `window.opener.postMessage({type:"${KSEB_MESSAGE_TYPE}",v:${KSEB_BOOKMARKLET_VERSION},result:v},${target});` +
+        `setTimeout(()=>{if(!done)copy("ERPNext at "+${target}+" did not respond. Keep the grid check dialog open, and reinstall the bookmarklet from the ERPNext address you are using.\\n\\n");},2000);` +
         `})();`;
     return "javascript:" + encodeURIComponent(source);
 }
@@ -346,7 +372,7 @@ function open_bookmarklet_install_dialog() {
     });
     const $wrapper = dialog.get_field("help").$wrapper;
     $wrapper.html(`
-        <p>${__("The bookmarklet sends the KSEB verification to ERPNext during a grid capacity check. Install it once on each browser.")}</p>
+        <p>${__("The bookmarklet checks the transformer capacity on the KSEB website and sends it to ERPNext. Install it once on each browser.")}</p>
         <div class="kseb-bookmarklet-help"></div>
     `);
     render_bookmarklet_help($wrapper.find(".kseb-bookmarklet-help"), false);
@@ -371,12 +397,13 @@ function mark_bookmarklet_used() {
 
 // Errors
 
-function get_frappe_error_message(xhr) {
+function get_frappe_error_message(r) {
+    // Frappe passes the parsed response for a ValidationError (417), and the xhr otherwise.
     try {
-        const response = JSON.parse(xhr.responseText || "{}");
+        const response = r && r.responseText !== undefined ? JSON.parse(r.responseText || "{}") : (r || {});
         return response._server_messages ? JSON.parse(response._server_messages).join(" ") : (response.exception || "");
     } catch (e) {
-        return xhr.responseText || "";
+        return (r && r.responseText) || "";
     }
 }
 
@@ -384,8 +411,8 @@ function is_kseb_captcha_error(message) {
     return /captcha rejected by kseb|captcha is required/i.test(message);
 }
 
-function is_kseb_turnstile_error(message) {
-    return /turnstile verification/i.test(message);
+function is_kseb_bookmarklet_error(message) {
+    return /reinstall the kseb bookmarklet/i.test(message);
 }
 
 function is_kseb_validation_error(message) {
